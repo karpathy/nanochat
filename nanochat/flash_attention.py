@@ -13,6 +13,8 @@ Usage (drop-in replacement for FA3):
     # Inference (with KV cache)
     y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, ...)
 """
+import warnings
+
 import torch
 import torch.nn.functional as F
 
@@ -31,19 +33,28 @@ def _load_flash_attention_3():
         import os
         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         from kernels import get_kernel, has_kernel
-        # The varunneal kernel obtains better results for H100/Hopper
+        hopper_error = None
         if major == 9:
-            hf_kernel = "varunneal/flash-attention-3"
-            return get_kernel(hf_kernel).flash_attn_interface
-        else:
-            hf_kernel = "kernels-community/flash-attn3"
-            if has_kernel(hf_kernel):
-                return get_kernel(hf_kernel).flash_attn_interface
-            else:
-                return None
+            try:
+                return get_kernel("varunneal/flash-attention-3", revision="main").flash_attn_interface
+            except Exception as exc:
+                # New kernels releases resolve Hub kernel repositories, and this one is a model.
+                hopper_error = exc
 
-    except Exception:
-        return None
+        hf_kernel = "kernels-community/flash-attn3"
+        if has_kernel(hf_kernel, revision="main"):
+            kernel = get_kernel(hf_kernel, revision="main")
+            return getattr(kernel, "flash_attn_interface", kernel)
+        if hopper_error is not None:
+            raise hopper_error
+
+    except Exception as exc:
+        warnings.warn(
+            f"Flash Attention 3 initialization failed ({exc}); using SDPA.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return None
 
 
 _fa3 = _load_flash_attention_3()
