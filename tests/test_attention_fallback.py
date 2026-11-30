@@ -13,11 +13,60 @@ Note on test structure:
     2. TestSDPAOnly: Tests that only exercise the SDPA fallback path. These can run
        on any device (CUDA, CPU, MPS) with the appropriate dtype for that device.
 """
+import sys
+from types import SimpleNamespace
+
 import torch
 import pytest
 import nanochat.flash_attention as fa_module
 from nanochat.flash_attention import flash_attn, HAS_FA3
 from nanochat.engine import KVCache
+
+
+@pytest.fixture
+def cuda_loader(monkeypatch):
+    monkeypatch.setenv("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def configure(major, get_kernel, has_kernel):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (major, 0))
+        monkeypatch.setitem(
+            sys.modules, "kernels", SimpleNamespace(get_kernel=get_kernel, has_kernel=has_kernel)
+        )
+
+    return configure
+
+
+@pytest.mark.parametrize("major, hopper_available", [(9, True), (9, False), (8, False)])
+def test_fa3_loader_resolves_supported_kernel(cuda_loader, major, hopper_available):
+    interface = object()
+    hopper = "varunneal/flash-attention-3"
+    community = "kernels-community/flash-attn3"
+
+    def get_kernel(repo_id, *, revision):
+        assert revision
+        if repo_id == hopper:
+            if not hopper_available:
+                raise FileNotFoundError(repo_id)
+            return SimpleNamespace(flash_attn_interface=interface)
+        assert repo_id == community and not hopper_available
+        return interface
+
+    def has_kernel(repo_id, *, revision):
+        assert repo_id == community and revision
+        return True
+
+    cuda_loader(major, get_kernel, has_kernel)
+    assert fa_module._load_flash_attention_3() is interface
+
+
+def test_fa3_loader_reports_failure_and_leaves_sdpa_available(cuda_loader):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("Kernel build lookup failed")
+
+    cuda_loader(9, unavailable, unavailable)
+    with pytest.warns(RuntimeWarning, match="Kernel build lookup failed.*SDPA"):
+        assert fa_module._load_flash_attention_3() is None
 
 
 def set_impl(impl):
