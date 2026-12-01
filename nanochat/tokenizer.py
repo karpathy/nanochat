@@ -20,11 +20,13 @@ SPECIAL_TOKENS = [
     "<|output_end|>",
 ]
 
-# NOTE: this split pattern deviates from GPT-4 in that we use \p{N}{1,2} instead of \p{N}{1,3}
-# I did this because I didn't want to "waste" too many tokens on numbers for smaller vocab sizes.
-# I verified that 2 is the sweet spot for vocab size of 32K. 1 is a bit worse, 3 was worse still.
-SPLIT_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
-
+# NOTE: this split pattern deviates from GPT-4 in two ways:
+# 1) we use \p{N}{1,2} instead of \p{N}{1,3} for numbers
+# 2) combining marks (\p{M}) and ZWJ/ZWNJ are treated as part of words. In Indic scripts
+#    (Bengali, Hindi, Tamil, ...) vowel signs and viramas are Unicode marks, not letters, so
+#    \p{L}+ alone splits every word at each vowel sign (e.g. Bengali "আমি" -> "আম" + "ি").
+#    For Latin-script text this is identical to the original pattern.
+SPLIT_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{M}\p{N}\u200c\u200d]?+[\p{L}\p{M}\u200c\u200d]+|\p{N}{1,2}| ?[^\s\p{L}\p{M}\p{N}\u200c\u200d]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
 # -----------------------------------------------------------------------------
 # Tokenizer based on rustbpe + tiktoken combo
 import pickle
