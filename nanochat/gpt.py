@@ -339,14 +339,15 @@ class GPT(nn.Module):
         return num_flops_per_token
 
     def num_matmul_params(self):
-        """
-        The number of parameters that participate in matmuls with the token stream,
-        i.e. contribute 2 FLOPs/param to the forward pass. Counted structurally: every
-        matmul in this model goes through the Linear class, while non-matmul params
-        (embeddings = lookups, per-layer scalars) are nn.Embedding or raw Parameters.
-        """
-        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, Linear))
-        return matmul_params
+         """
+         The number of parameters that participate in matmuls with the token stream,
+         i.e. contribute 2 FLOPs/param to the forward pass. Counted structurally: every
+         matmul in this model goes through an nn.Linear (our Linear, or Float8Linear when
+         --fp8 is on), while non-matmul params (embeddings = lookups, per-layer scalars)
+        are nn.Embedding or raw Parameters.
+         """
+         matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
+         return matmul_params
 
     def estimate_decode_flops(self, context_len):
         """
