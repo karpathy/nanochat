@@ -81,19 +81,20 @@ Polar Express Sign Method for orthogonalization.
 https://arxiv.org/pdf/2505.16932
 by Noah Amsel, David Persson, Christopher Musco, Robert M. Gower.
 
-NorMuon variance reduction: per-neuron/column adaptive learning rate that normalizes
-update scales after orthogonalization (Muon's output has non-uniform scales across neurons).
-https://arxiv.org/pdf/2510.05491
+This is a dedicated max3 + Muon+ speedrun build: the Muon step runs the max3
+configuration (the '--muon-eq-mode=max3' ablation of the research trees) with
+Muon+ renormalization, while NorMuon variance reduction is removed. Relative to upstream:
 
-Two more (very) slight and optional improvements:
-1) MuonEq row equilibration: rescale each row to the mean row norm so the spectrum
-entering orthogonalization is better conditioned (https://arxiv.org/abs/2603.28254)
-2) Muon+ renormalization: snap the Frobenius norm to sqrt(min(m, n)), the norm of an exactly
-semi-orthogonal matrix, correcting for under-convergence of the polar iteration (https://arxiv.org/abs/2602.21545)
+1) MuonEq max3 equilibration: rescale lines along the larger dimension to the mean
+line norm so the spectrum entering orthogonalization is better conditioned
+(https://arxiv.org/abs/2603.28254); square matrices skip equilibration entirely.
+2) Muon+ renormalization (https://arxiv.org/abs/2602.21545) snaps the update's
+Frobenius norm to sqrt(min(m, n)) after the polar iteration.
+3) NorMuon variance reduction (https://arxiv.org/pdf/2510.05491) is removed.
 
 Some of the changes in nanochat implementation:
 - Uses a simpler, more general approach to parameter grouping and stacking
-- Uses a single fused kernel for the momentum -> polar_express -> variance_reduction -> update step
+- Uses a single fused kernel for the momentum -> equilibration -> polar_express -> update step
 - Makes no assumptions about model architecture (e.g. that attention weights are fused into QKVO format)
 """
 
@@ -113,16 +114,13 @@ def muon_step_fused(
     stacked_grads: Tensor,          # (12, 768, 3072) - stacked gradients
     stacked_params: Tensor,         # (12, 768, 3072) - stacked parameters
     momentum_buffer: Tensor,        # (12, 768, 3072) - first moment buffer
-    second_momentum_buffer: Tensor, # (12, 768, 1) or (12, 1, 3072) - factored second moment
     momentum_t: Tensor,             # () - 0-D CPU tensor, momentum coefficient
     lr_t: Tensor,                   # () - 0-D CPU tensor, learning rate
     wd_t: Tensor,                   # () - 0-D CPU tensor, weight decay
-    beta2_t: Tensor,                # () - 0-D CPU tensor, beta2 for second moment
     ns_steps: int,                  # 5 - number of Newton-Schulz/Polar Express iterations
-    red_dim: int,                   # -1 or -2 - reduction dimension for variance
 ) -> None:
     """
-    Fused Muon step: momentum -> polar_express -> variance_reduction -> cautious_update
+    Fused Muon step: momentum -> max3 equilibration -> polar_express -> Muon+ -> cautious_update
     All in one compiled graph to eliminate Python overhead between ops.
     Some of the constants are 0-D CPU tensors to avoid recompilation when values change.
     """
@@ -135,10 +133,17 @@ def muon_step_fused(
     # Cast to bf16 for speed when available; skip cast otherwise (fp16 is unstable here due to limited exponent range)
     X = g.bfloat16() if COMPUTE_DTYPE == torch.bfloat16 else g
 
-    # MuonEq row equilibration: rescale each row to the mean row norm so the spectrum entering orthogonalization is better conditioned
-    target = X.float().norm(dim=(-2, -1), keepdim=True) / (X.size(-2) ** 0.5)
-    row_norm = X.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    X = X * (target / row_norm).to(X.dtype)
+    # MuonEq max3 equilibration: rescale lines along the larger dimension to the mean
+    # line norm so the spectrum entering orthogonalization is better conditioned;
+    # square matrices skip equilibration entirely. Fast path: reuse the per-line
+    # squared sums for the Frobenius norm -- one fused reduction pass instead of two.
+    if X.size(-2) != X.size(-1):
+        eq_axis = -1 if X.size(-2) > X.size(-1) else -2
+        num_lines = X.size(-2) if eq_axis == -1 else X.size(-1)
+        line_sq = X.float().square().sum(dim=eq_axis, keepdim=True)
+        target = line_sq.sum(dim=(-2, -1), keepdim=True).sqrt() / (num_lines ** 0.5)
+        line_norm = line_sq.sqrt().clamp_min(1e-6)
+        X = X * (target / line_norm).to(X.dtype)
 
     # Polar Express orthogonalization: replace each update with the nearest orthogonal matrix
     X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6)
@@ -155,25 +160,12 @@ def muon_step_fused(
     # Cast back to the param dtype (MPS errors on the mixed-dtype ops below when X is bf16)
     g = X.to(stacked_params.dtype)
 
-    # Muon+ renormalization: snap Frobenius norm to sqrt(min(m, n))
+    # Muon+: snap the Frobenius norm to that of a semi-orthogonal matrix.
     target_norm = min(g.size(-2), g.size(-1)) ** 0.5
     current_norm = g.float().norm(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
     g = g * (target_norm / current_norm).to(g.dtype)
 
-    # Variance reduction
-    beta2 = beta2_t.to(g.dtype)
-    v_mean = g.float().square().mean(dim=red_dim, keepdim=True)
-    red_dim_size = g.size(red_dim)
-    v_norm_sq = v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size
-    v_norm = v_norm_sq.sqrt()
-    second_momentum_buffer.lerp_(v_mean.to(dtype=second_momentum_buffer.dtype), 1 - beta2)
-    step_size = second_momentum_buffer.clamp_min(1e-10).rsqrt()
-    scaled_sq_sum = (v_mean * red_dim_size) * step_size.float().square()
-    v_norm_new = scaled_sq_sum.sum(dim=(-2, -1), keepdim=True).sqrt()
-    final_scale = step_size * (v_norm / v_norm_new.clamp_min(1e-10))
-    g = g * final_scale.to(g.dtype)
-
-    # Cautious weight decay + parameter update
+    # Cautious weight decay + parameter update (no NorMuon in this build)
     lr = lr_t.to(g.dtype)
     wd = wd_t.to(g.dtype)
     mask = (g * stacked_params) >= 0
@@ -241,7 +233,7 @@ class MuonAdamW(torch.optim.Optimizer):
     - reduce_scatter the stacked grads so each rank gets its chunk.
     - Each rank computes Muon update only for params it owns.
     - all_gather the updated params back to all ranks.
-    - Optimizer state (momentum_buffer, second_momentum_buffer) is sharded by chunk.
+    - Optimizer state (momentum_buffer) is sharded by chunk.
     - Padding: if K doesn't divide evenly, we zero-pad to (ceil(K/N) * N) for comm,
       then ignore the padding when copying back.
 
@@ -255,7 +247,7 @@ class MuonAdamW(torch.optim.Optimizer):
             - 'params': List of parameters
             - 'kind': 'adamw' or 'muon'
             - For AdamW groups: 'lr', 'betas', 'eps', 'weight_decay'
-            - For Muon groups: 'lr', 'momentum', 'ns_steps', 'beta2', 'weight_decay'
+            - For Muon groups: 'lr', 'momentum', 'ns_steps', 'weight_decay'
     """
     def __init__(self, param_groups: list[dict]):
         super().__init__(param_groups, defaults={})
@@ -269,7 +261,6 @@ class MuonAdamW(torch.optim.Optimizer):
         self._muon_momentum_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
 
     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
@@ -304,10 +295,15 @@ class MuonAdamW(torch.optim.Optimizer):
         p = params[0]
         shape, device, dtype = p.shape, p.device, p.dtype
 
-        # Stack grads and zero-pad to padded_num_params
-        grad_stack = torch.stack([p.grad for p in params])
+        # Write the stack directly into the reduce-scatter input. Fall back to the
+        # stack-then-copy path when a mixed-dtype stack would promote the inputs.
+        uniform_dtype = all(param.dtype == dtype for param in params)
         stacked_grads = torch.empty(padded_num_params, *shape, dtype=dtype, device=device)
-        stacked_grads[:len(params)].copy_(grad_stack)
+        grads = [param.grad for param in params]
+        if uniform_dtype:
+            torch.stack(grads, out=stacked_grads[:len(params)])
+        else:
+            stacked_grads[:len(params)].copy_(torch.stack(grads))
         if len(params) < padded_num_params:
             stacked_grads[len(params):].zero_()
 
@@ -315,7 +311,8 @@ class MuonAdamW(torch.optim.Optimizer):
         grad_chunk = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
         future = dist.reduce_scatter_tensor(grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True).get_future()
 
-        return dict(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
+        return dict(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads,
+                    chunk_size=chunk_size, uniform_dtype=uniform_dtype)
 
     def _compute_adamw(self, group: dict, info: dict, gather_list: list, rank: int, world_size: int) -> None:
         """Wait for reduce, compute AdamW updates, launch gathers for large params."""
@@ -377,36 +374,39 @@ class MuonAdamW(torch.optim.Optimizer):
         state = self.state[p]
         if "momentum_buffer" not in state:
             state["momentum_buffer"] = torch.zeros(chunk_size, *shape, dtype=dtype, device=device)
-        if "second_momentum_buffer" not in state:
-            state_shape = (chunk_size, shape[-2], 1) if shape[-2] >= shape[-1] else (chunk_size, 1, shape[-1])
-            state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
-        red_dim = -1 if shape[-2] >= shape[-1] else -2
 
+        updated_params = torch.empty_like(grad_chunk) if info["stacked_grads"] is not None else None
+        stack_into_gather = updated_params is not None and info.get("uniform_dtype", False)
         stacked_owned = None
         if num_owned > 0:
             owned_params = [params[start_idx + i] for i in range(num_owned)]
-            stacked_owned = torch.stack(owned_params)
+            if stack_into_gather:
+                # Stack the params directly into the all_gather input buffer; the
+                # fused kernel then updates them in place, skipping one full copy.
+                stacked_owned = updated_params[:num_owned]
+                torch.stack(owned_params, out=stacked_owned)
+            else:
+                stacked_owned = torch.stack(owned_params)
 
             # Fill 0-D tensors and run fused kernel
             self._muon_momentum_t.fill_(group["momentum"])
-            self._muon_beta2_t.fill_(group["beta2"])
             self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
             self._muon_wd_t.fill_(group["weight_decay"])
             muon_step_fused(
                 grad_chunk[:num_owned], stacked_owned,
-                state["momentum_buffer"][:num_owned], state["second_momentum_buffer"][:num_owned],
-                self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
-                group["ns_steps"], red_dim,
+                state["momentum_buffer"][:num_owned],
+                self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t,
+                group["ns_steps"],
             )
 
-        if info['stacked_grads'] is None:
+        if updated_params is None:
             # Single rank: no gather needed, the updated stack maps directly onto the params
             gather_list.append(dict(future=None, stacked_params=stacked_owned, params=params))
             return
 
-        # Build the input buffer for all_gather
-        updated_params = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
-        if num_owned > 0:
+        # The all_gather input already holds the updated params (stack_into_gather);
+        # only the mixed-dtype fallback pays the copy here.
+        if num_owned > 0 and not stack_into_gather:
             updated_params[:num_owned].copy_(stacked_owned)
         if num_owned < chunk_size:
             updated_params[num_owned:].zero_()
