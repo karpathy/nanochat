@@ -7,6 +7,7 @@ python -m pytest tests/test_tasks.py -v
 
 import numpy as np
 import pyarrow as pa
+import pytest
 from tasks.common import Task, TaskMixture, HubDataset, render_mc
 
 
@@ -41,6 +42,16 @@ def test_task_slicing():
     task = ToyTask(n=10, start=0, stop=10, step=3) # 0, 3, 6, 9
     assert len(task) == 4
     assert [task[i]["i"] for i in range(4)] == [0, 3, 6, 9]
+
+
+def test_task_slicing_out_of_range():
+    # a logical view must not expose examples outside its own bounds
+    task = ToyTask(n=10, start=2, stop=5)
+    assert len(task) == 3
+    with pytest.raises(IndexError):
+        task[3] # physical index 5 is within the dataset but outside the view
+    with pytest.raises(IndexError):
+        task[-1]
 
 
 def test_mixture_covers_all_examples_deterministically():
