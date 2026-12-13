@@ -4,8 +4,9 @@ Test Engine class. Example run:
 python -m pytest tests/test_engine.py -v
 """
 
+import sys
 import torch
-from nanochat.engine import KVCache, Engine
+from nanochat.engine import KVCache, Engine, use_calculator
 from dataclasses import dataclass
 
 
@@ -265,3 +266,13 @@ def test_different_seeds_introduce_variation_when_temperature_nonzero():
 
     # Sanity check: sampling actually introduces variation
     assert len(outputs) > 1, "All seeds produced the same output which is statistically highly improbable."
+
+
+def test_use_calculator_preserves_commas_in_string_count():
+    """Thousands separators are stripped for math expressions, not inside string .count() calls."""
+    if sys.platform == "win32":
+        return
+    assert use_calculator("1,000 + 2,500") == 3500
+    assert use_calculator("'a,b,c'.count(',')") == 2
+    assert use_calculator("'foo,bar'.count('ob')") == 0
+    assert use_calculator("'strawberry'.count('r', 0, 5)") == 1
