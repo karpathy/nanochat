@@ -253,6 +253,7 @@ for step in range(num_steps):
         # We need one more loop because we can never exceed the device_batch_size
         assert inputs_all.size(0) % args.device_batch_size == 0
         num_passes = inputs_all.size(0) // args.device_batch_size
+        num_valid = (targets_all >= 0).sum().clamp(min=1)
         for pass_idx in range(num_passes):
             # Pluck out the batch for this pass
             b0, b1 = pass_idx * args.device_batch_size, (pass_idx + 1) * args.device_batch_size
@@ -264,9 +265,7 @@ for step in range(num_steps):
             logp = -model(inputs, targets, loss_reduction='none').view_as(inputs) # (B, T)
             # Calculate the PG objective. Note that ignore_index=-1 ensures that invalid tokens have loss 0.
             pg_obj = (logp * advantages.unsqueeze(-1)).sum()
-            # normalize by the number of valid tokens, number of passes, and examples_per_rank
-            num_valid = (targets >= 0).sum().clamp(min=1)
-            pg_obj = pg_obj / (num_valid * num_passes * examples_per_rank)
+            pg_obj = pg_obj / (num_valid * examples_per_rank)
             # Note, there is no need to add PPO ratio+clip because we are on policy
             # Finally, formulate the loss that we want to minimize (instead of objective we wish to maximize)
             loss = -pg_obj
