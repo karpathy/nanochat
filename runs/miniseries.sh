@@ -82,10 +82,16 @@ for d in "${DEPTHS[@]}"; do
 
     # Extract stats from log
     LOG_FILE="$RESULTS_DIR/${TAG}_train.log"
-    NUM_PARAMS=$(grep "Number of parameters:" "$LOG_FILE" | tail -1 | grep -oP '[\d,]+' | head -1 | tr -d ',')
-    NUM_SCALING_PARAMS=$(grep "Number of parameters:" "$LOG_FILE" | tail -1 | grep -oP 'scaling: [\d,]+' | grep -oP '[\d,]+' | tr -d ',')
+    PARAMS_TRANSFORMER=$(grep "^transformer_matrices " "$LOG_FILE" | tail -1 | grep -oP '[\d,]+' | tr -d ',')
+    PARAMS_LM=$(grep "^lm_head " "$LOG_FILE" | tail -1 | grep -oP '[\d,]+' | tr -d ',')
+    NUM_PARAMS=$(grep "^total " "$LOG_FILE" | tail -1 | grep -oP '[\d,]+' | tr -d ',')
     NUM_ITERS=$(grep "Calculated number of iterations" "$LOG_FILE" | tail -1 | sed 's/.*: //' | tr -d ',')
-    TOKENS_TRAINED=$((NUM_ITERS * 524288))
+    TOKENS_TRAINED=$(grep "Total number of training tokens:" "$LOG_FILE" | tail -1 | grep -oP '[\d,]+' | tr -d ',')
+    if [ -z "$PARAMS_TRANSFORMER" ] || [ -z "$PARAMS_LM" ] || [ -z "$NUM_PARAMS" ] || [ -z "$NUM_ITERS" ] || [ -z "$TOKENS_TRAINED" ]; then
+        log "ERROR: Failed to extract required training stats from $LOG_FILE"
+        exit 1
+    fi
+    NUM_SCALING_PARAMS=$((PARAMS_TRANSFORMER + PARAMS_LM))
     PARAM_DATA_RATIO=$(python -c "print(f'{$TOKENS_TRAINED / $NUM_SCALING_PARAMS:.2f}')")
     MODEL_DIM=$((d * 64))
     VAL_BPB=$(grep "Validation bpb:" "$LOG_FILE" | tail -1 | grep -oP '[\d.]+$')
