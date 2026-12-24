@@ -123,3 +123,66 @@ def test_loader_refuses_shards_from_another_tokenizer(dataset_dir):
     make_shard(str(dataset_dir / "train_00000.bin"), num_rows=2, row_len=4, seed=0, tokenizer_id=TOY_TOKENIZER_ID + 1)
     with pytest.raises(AssertionError, match="different tokenizer"):
         next(data_loader(B=1, T=4, split="train", device="cpu"))
+
+
+def test_pack_conversations_skips_unsupervised_and_avoids_nan():
+    from nanochat.gpt import GPT, GPTConfig
+    from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
+    from scripts.chat_prepare import pack_conversations
+
+    corpus = ["hello world quick brown fox jumps over the lazy dog "] * 16
+    tok = RustBPETokenizer.train_from_iterator(iter(corpus), 256 + len(SPECIAL_TOKENS) + 16)
+    row_len = 32
+    unsupervised = {"messages": [
+        {"role": "user", "content": "hello world " * 30},
+        {"role": "assistant", "content": "answer"},
+    ]}
+    supervised = {"messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]}
+
+    # all-unsupervised input produces no rows rather than an all-IGNORE row
+    empty_rows, _, skipped_only = pack_conversations([unsupervised], tok, row_len)
+    assert empty_rows.shape == (0, row_len, 2)
+    assert skipped_only == 1
+
+    # mixed input skips the truncated unsupervised conversation and keeps every row trainable
+    rows, _, skipped = pack_conversations([unsupervised, supervised], tok, row_len)
+    assert skipped == 1
+    assert rows.shape == (1, row_len, 2)
+    assert (rows[0, :, 1] != IGNORE).any()
+
+    # feeding the packed row as a B=1 micro-batch produces a finite loss (no 0/0 NaN)
+    x = torch.from_numpy(rows[:, :, 0].astype(np.int64))
+    y = torch.from_numpy(np.where(rows[:, :, 1] == IGNORE, -1, rows[:, :, 1]).astype(np.int64))
+    cfg = GPTConfig(sequence_len=row_len, vocab_size=tok.get_vocab_size(), n_layer=1, n_head=2, n_kv_head=2, n_embd=32)
+    loss = GPT(cfg, device="cpu")(x, y)
+    assert torch.isfinite(loss)
+
+
+def test_pack_conversations_uses_row_len_plus_one_max_tokens():
+    from scripts.chat_prepare import pack_conversations
+
+    class SpyTokenizer:
+        def __init__(self):
+            self.seen_max_tokens = []
+
+        def get_bos_token_id(self):
+            return 0
+
+        def render_conversation(self, conversation, max_tokens=2048):
+            self.seen_max_tokens.append(max_tokens)
+            # 2049 user/prompt tokens + 2 assistant tokens -> only survives if max_tokens > 2048
+            ids = list(range(1, 2052))[:max_tokens]
+            mask = ([0] * 2049 + [1, 1])[:max_tokens]
+            return ids, mask
+
+    tok = SpyTokenizer()
+    row_len = 2050
+    rows, content_tokens, skipped = pack_conversations([{"messages": []}], tok, row_len)
+    assert tok.seen_max_tokens == [row_len + 1]
+    assert skipped == 0
+    assert content_tokens == row_len
+    assert rows.shape == (1, row_len, 2)
+    assert rows[0, -1, 1] == 2051
