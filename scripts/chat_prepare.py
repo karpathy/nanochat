@@ -13,13 +13,16 @@ are padded rather than cropped. Val is SmolTalk's test split.
 
     sft_train_NNNNN.bin (fixed-size chunks of conversations), sft_val_00000.bin
 
-Shards that exist are skipped. Changing the mix (e.g. --primer-epochs) needs the
-sft_*.bin shards deleted.
+Shards that exist are skipped. Changing --smoltalk-shards or --primer-epochs needs the
+sft_train_*.bin shards deleted.
 
 python -m scripts.chat_prepare
+python -m scripts.chat_prepare --smoltalk-shards 1 --primer-epochs 0  # small run, full validation split
 """
 
 import os
+import glob
+import json
 import time
 import random
 import argparse
@@ -34,9 +37,12 @@ from nanochat.dataloader import write_shard, read_header, split_info, pack_rows,
 from harness.tasks import SmolTalk, MMLU
 
 parser = argparse.ArgumentParser(description="Prepare the chat data: the packed SFT rows")
+parser.add_argument("--smoltalk-shards", type=int, help="use the first N SmolTalk training Parquet shards before shuffling (default: all)")
 parser.add_argument("--primer-epochs", type=int, default=3, help="epochs of the multiple-choice format primer (MMLU auxiliary_train) in the SFT mix")
 parser.add_argument("-w", "--num-workers", type=int, default=32, help="parallel workers for packing shards")
 args = parser.parse_args()
+if args.smoltalk_shards is not None and args.smoltalk_shards < 1:
+    parser.error("--smoltalk-shards must be positive")
 print(format_invocation(args))
 
 SHARD_CONVERSATIONS = 20_000 # conversations per SFT train shard (fixed, so shard names don't depend on -w)
@@ -48,14 +54,31 @@ tokenizer_dir = get_tokenizer_dir()
 assert os.path.exists(os.path.join(tokenizer_dir, "tokenizer.pkl")), f"No tokenizer in {dataset_dir}: run python -m scripts.base_prepare first"
 row_len, _, vocab_size, active_tokenizer_id = split_info("val")
 
+# Packed shards are named by index, so changing the mix could silently reuse
+# old rows (or leave extra shards in the training split). Check before downloading.
+mix_path = os.path.join(dataset_dir, "sft_mix.json")
+mix = dict(smoltalk_shards=args.smoltalk_shards, primer_epochs=args.primer_epochs)
+if glob.glob(os.path.join(dataset_dir, "sft_train_*.bin")):
+    # Shards packed before this option existed always used the full split.
+    compatible = args.smoltalk_shards is None
+    if os.path.exists(mix_path):
+        with open(mix_path) as f:
+            compatible = json.load(f) == mix
+    if not compatible:
+        parser.error("SFT mix changed: remove the sft_train_*.bin shards to re-pack")
+else:
+    with open(mix_path, "w") as f:
+        json.dump(mix, f)
+
 def sft_conversations(split):
     """The conversations of an SFT split as (source, row) pairs in a fixed shuffled order,
     so the sources are mixed throughout training. The primer is oversampled by repetition."""
     if split == "sft_train":
-        smoltalk = SmolTalk(split="train")
-        primer = MMLU(split="auxiliary_train")
+        smoltalk = SmolTalk(split="train", max_shards=args.smoltalk_shards)
         pairs = [(smoltalk, row) for row in range(len(smoltalk))]
-        pairs += [(primer, row) for _ in range(args.primer_epochs) for row in range(len(primer))]
+        if args.primer_epochs > 0:
+            primer = MMLU(split="auxiliary_train")
+            pairs += [(primer, row) for _ in range(args.primer_epochs) for row in range(len(primer))]
         random.Random(42).shuffle(pairs)
     else:
         smoltalk = SmolTalk(split="test")
@@ -122,6 +145,7 @@ print(format_record("summary",
     row_len=row_len,
     sft_train_rows=sft_train_rows,
     sft_val_rows=sft_val_rows,
+    smoltalk_shards=args.smoltalk_shards,
     primer_epochs=args.primer_epochs,
     pack_time_sec=round(pack_time, 1),
 ))

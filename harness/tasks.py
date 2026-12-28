@@ -45,7 +45,7 @@ class HubDataset:
         return row
 
 
-def load_hub_dataset(repo_id, subset="default", split="train"):
+def load_hub_dataset(repo_id, subset="default", split="train", max_shards=None):
     """
     Minimal stand-in for HuggingFace datasets.load_dataset(repo_id, subset, split=split).
     Every dataset on the hub has an auto-generated parquet export. We list the parquet
@@ -55,6 +55,10 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     base_dir = get_base_dir()
     slug = repo_id.replace("/", "--")
     shards_dir = os.path.join(base_dir, "task_data", slug, subset, split)
+    # A complete cache can serve any prefix. Otherwise keep a bounded download
+    # separate so its manifest can never pass for the full split.
+    if max_shards is not None and not os.path.exists(os.path.join(shards_dir, "manifest.json")):
+        shards_dir = os.path.join(shards_dir, f"first-{max_shards}")
     # the manifest is written last, so its existence means the download completed
     manifest_path = os.path.join(shards_dir, "manifest.json")
     if not os.path.exists(manifest_path):
@@ -67,7 +71,7 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
                 with urllib.request.urlopen(listing_url) as response:
                     shard_urls = json.loads(response.read())
                 filenames = []
-                for shard_index, shard_url in enumerate(shard_urls):
+                for shard_index, shard_url in enumerate(shard_urls[:max_shards]):
                     filename = f"{shard_index:05d}.parquet"
                     print(f"Downloading {shard_url} ...")
                     with urllib.request.urlopen(shard_url) as response:
@@ -79,7 +83,7 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
                     json.dump(filenames, f)
     with open(manifest_path, "r") as f:
         filenames = json.load(f)
-    shard_paths = [os.path.join(shards_dir, filename) for filename in filenames]
+    shard_paths = [os.path.join(shards_dir, filename) for filename in filenames[:max_shards]]
     tables = [pq.read_table(path) for path in shard_paths]
     table = pa.concat_tables(tables)
     return HubDataset(table)
@@ -102,9 +106,9 @@ class SmolTalk:
     General conversations: an optional system message, then user/assistant turns.
     train is 460K rows, test is 24K."""
 
-    def __init__(self, split):
+    def __init__(self, split, max_shards=None):
         assert split in ["train", "test"], "SmolTalk split must be train|test"
-        self.ds = load_hub_dataset("HuggingFaceTB/smol-smoltalk", split=split).shuffle(seed=42)
+        self.ds = load_hub_dataset("HuggingFaceTB/smol-smoltalk", split=split, max_shards=max_shards).shuffle(seed=42)
 
     def __len__(self):
         return len(self.ds)
